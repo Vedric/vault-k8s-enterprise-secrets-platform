@@ -1,3 +1,5 @@
+![Vault on AKS, Secrets management on Azure](.github/banner.svg)
+
 # Vault K8s Enterprise Secrets Platform
 
 [![Terraform CI/CD](https://github.com/Vedric/vault-k8s-enterprise-secrets-platform/actions/workflows/terraform.yml/badge.svg)](https://github.com/Vedric/vault-k8s-enterprise-secrets-platform/actions/workflows/terraform.yml)
