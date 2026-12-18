@@ -1,232 +1,192 @@
-![Vault on AKS, Secrets management on Azure](.github/banner.svg)
+![Vault on AKS, secrets management on Azure](.github/banner.svg)
 
-# Vault K8s Enterprise Secrets Platform
+# Vault on AKS · Secrets for Kubernetes workloads
 
 [![Terraform CI/CD](https://github.com/Vedric/vault-k8s-enterprise-secrets-platform/actions/workflows/terraform.yml/badge.svg)](https://github.com/Vedric/vault-k8s-enterprise-secrets-platform/actions/workflows/terraform.yml)
-![Terraform](https://img.shields.io/badge/Terraform-%3E%3D1.5-blueviolet)
-![Vault](https://img.shields.io/badge/Vault-1.17+-yellow)
-![Kubernetes](https://img.shields.io/badge/Kubernetes-1.32-blue)
 
-Enterprise-grade HashiCorp Vault secrets management platform on Azure Kubernetes Service (AKS). This project demonstrates a production-ready deployment with HA Raft storage, auto-unseal via Azure Key Vault, path-based multi-tenancy, dynamic secret rotation, dual secret injection patterns (Vault Agent Sidecar + External Secrets Operator), and full observability (Prometheus metrics, Loki audit logs, Grafana dashboards).
+How should a pod receive a short-lived database password? This project deploys HashiCorp Vault on Azure Kubernetes Service and demonstrates two ways to deliver credentials. Follow a secret from the workload identity to the application, then inspect what happens when the credential rotates.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/hashicorp/design-system/main/packages/flight-icons/svg/vault-color-24.svg" height="32" alt="Vault" title="Vault"> &nbsp;
+  <img src="https://avatars.githubusercontent.com/u/6844498?s=200&v=4" height="32" alt="Azure" title="Azure"> &nbsp;
+  <img src="https://github.com/cncf/artwork/raw/main/projects/kubernetes/icon/color/kubernetes-icon-color.svg" height="32" alt="Kubernetes" title="Kubernetes"> &nbsp;
+  <img src="https://raw.githubusercontent.com/hashicorp/design-system/main/packages/flight-icons/svg/terraform-color-24.svg" height="32" alt="Terraform" title="Terraform"> &nbsp;
+  <img src="https://github.com/cncf/artwork/raw/main/projects/helm/icon/color/helm-icon-color.svg" height="32" alt="Helm" title="Helm"> &nbsp;
+  <img src="https://www.postgresql.org/media/img/about/press/elephant.png" height="32" alt="PostgreSQL" title="PostgreSQL"> &nbsp;
+  <img src="https://github.com/external-secrets.png?size=64" height="32" alt="External Secrets Operator" title="External Secrets Operator"> &nbsp;
+  <img src="https://github.com/cncf/artwork/raw/main/projects/prometheus/icon/color/prometheus-icon-color.svg" height="32" alt="Prometheus" title="Prometheus"> &nbsp;
+  <img src="https://github.com/grafana/grafana/raw/04775ec940c07837bbe8a3f5fb84befb6910989a/public/app/plugins/datasource/loki/img/loki_icon.svg" height="32" alt="Loki" title="Loki"> &nbsp;
+  <img src="https://avatars.githubusercontent.com/u/7195757?s=200&v=4" height="32" alt="Grafana" title="Grafana">
+</p>
+
+[Architecture](#architecture) · [Secret delivery](#secret-delivery) · [Quick start](#quick-start) · [Operations](#operations) · [Documentation](#documentation)
 
 ## Architecture
 
-```
-                        +---------------------------+
-                        |     Azure West Europe     |
-                        +---------------------------+
-                        |                           |
-        +---------------+---+   +---+---------------+---+
-        |   AKS Cluster     |   | Azure Key Vault       |
-        | (2x B2s_v2 nodes) |   | (Auto-Unseal)         |
-        |                   |   |                       |
-        | +---------------+ |   | - RSA 2048 unseal key |
-        | | vault-0 (HA)  | |   | - Managed Identity    |
-        | | vault-1 (HA)  |<----+ - Workload Identity   |
-        | | vault-2 (HA)  | |   |   Federation          |
-        | | (Raft storage)| |   +-----------------------+
-        | +-------+-------+ |
-        |         |          |   +-----------------------+
-        | +-------v--------+ |   | Log Analytics         |
-        | | Vault Agent    | |   | + Container Insights  |
-        | | Injector       | |   +-----------------------+
-        | +----------------+ |
-        |                    |
-        | +----------------+ |
-        | | External       | |
-        | | Secrets Op.    | |
-        | +-------+--------+ |
-        |         |          |
-        | +-------v--------+ |
-        | | App Namespaces | |
-        | | - team-platform| |
-        | | - team-appdev  | |
-        | | - team-data    | |
-        | +----------------+ |
-        +--------------------+
+Three Vault replicas use integrated Raft storage. Azure Key Vault provides auto-unseal through workload identity. Applications authenticate to Vault with Kubernetes service accounts. Vault policies determine which paths each identity can read.
+
+```mermaid
+flowchart TD
+  A[Pod service account] --> B[Kubernetes auth]
+  B --> C[Vault on AKS]
+  K[Azure Key Vault] -->|Auto-unseal| C
+  C --> R[Raft storage]
+  C -->|Dynamic credentials| P[PostgreSQL]
+  C -->|Secret data| V[Vault Agent]
+  C -->|Secret data| E[External Secrets Operator]
+  V --> F[Mounted file]
+  E --> S[Kubernetes Secret]
 ```
 
-### Vault Secret Paths (Path-Based Multi-Tenancy)
+[Architecture overview](docs/architecture.md) · [Dynamic credentials and PKI](docs/dynamic-secrets.md)
 
+### 🔐 Tenant boundaries
+
+Each team has a KV v2 prefix and HCL policies. Shared infrastructure values have a separate read-only path. These controls operate within one Vault OSS deployment. Review the [multi-tenancy design](docs/multi-tenancy.md) before choosing an isolation model.
+
+```text
+secret/team-platform/
+secret/team-appdev/
+secret/team-data/
+secret/shared/infra/
 ```
-secret/
-├── team-platform/     # Infrastructure secrets, TF state encryption keys
-├── team-appdev/       # Application credentials, API keys
-├── team-data/         # Database credentials (auto-rotated)
-└── shared/
-    └── infra/         # Shared read-only infrastructure secrets
-```
 
-> **Note:** This project uses Vault OSS with path-based multi-tenancy. Vault Enterprise
-> namespaces are simulated through KV v2 path prefixes combined with granular HCL policies.
-> This approach provides equivalent isolation for most use cases while keeping the
-> deployment free of licensing costs. See [docs/multi-tenancy.md](docs/multi-tenancy.md)
-> for a detailed comparison.
+## Secret delivery
 
-## Prerequisites
+| Pattern | What the application reads | What to verify during rotation |
+| --- | --- | --- |
+| **Vault Agent sidecar** | A file rendered inside the pod | Check that the template updates and the process rereads the file. |
+| **External Secrets Operator** | A Kubernetes Secret synced from Vault | Check refresh settings and RBAC. Restart workloads that consume secrets as environment variables. |
 
-| Tool | Version | Purpose |
-|------|---------|---------|
-| [Terraform](https://www.terraform.io/) | >= 1.5 | Infrastructure provisioning |
-| [Azure CLI](https://docs.microsoft.com/en-us/cli/azure/) | >= 2.50 | Azure authentication and resource management |
-| [Helm](https://helm.sh/) | >= 3.12 | Kubernetes package management |
-| [kubectl](https://kubernetes.io/docs/tasks/tools/) | >= 1.32 | Kubernetes cluster interaction |
-| [bats-core](https://github.com/bats-core/bats-core) | >= 1.10 | Shell-based test framework |
-| [tflint](https://github.com/terraform-linters/tflint) | >= 0.50 | Terraform linting |
-| [checkov](https://www.checkov.io/) | >= 3.0 | Infrastructure security scanning |
-| [jq](https://jqlang.github.io/jq/) | >= 1.6 | JSON processing in scripts |
-| openssl | >= 1.1 | Password generation for database deployments |
+Choose the Agent when the application can reload files and you want to avoid persisting values in Kubernetes Secrets. Choose ESO when an existing application already expects the Kubernetes Secret API. [Compare both implementations](docs/secret-injection.md).
 
-You also need an Azure subscription with **Contributor** role access.
+## Quick start
 
-## Quick Start
+> **Azure costs**  
+> This walkthrough creates billable resources. Confirm the subscription, region and Terraform plan before applying changes. Keep state files and initialization output out of source control.
+
+<details>
+<summary><strong>Prerequisites and Azure access</strong></summary>
+
+Use a development subscription with Contributor access and review permissions for the state backend and workload identities.
+
+| Purpose | Minimum versions |
+| --- | --- |
+| Provisioning | Terraform 1.5, Azure CLI 2.50 |
+| Cluster operations | Helm 3.12, kubectl 1.32 |
+| Validation | bats-core 1.10, TFLint 0.50, Checkov 3.0 |
+| Scripting | jq 1.6, OpenSSL 1.1 |
+
+</details>
+
+### 1 · Prepare the development environment
+
+Run the commands from the repository root in Bash. Choose a globally unique storage account name and use the same name in `terraform/environments/dev/backend.tfvars`. Skip backend creation if your environment already has one.
 
 ```bash
-# 1. Authenticate to Azure
 az login
 az account set --subscription "<your-subscription-id>"
+az account show --query '{name:name, id:id}'
 
-# 2. Bootstrap the Terraform state backend (one-time setup)
+STATE_ACCOUNT="<unique-storage-account-name>"
 az group create --name rg-vault-terraform-state --location westeurope
 az storage account create \
-  --name stvaultk8stfstatedev \
+  --name "$STATE_ACCOUNT" \
   --resource-group rg-vault-terraform-state \
   --location westeurope \
   --sku Standard_LRS \
   --encryption-services blob
-az storage container create \
-  --name tfstate \
-  --account-name stvaultk8stfstatedev
+az storage container create --name tfstate --account-name "$STATE_ACCOUNT"
+```
 
-# 3. Deploy infrastructure
+### 2 · Review the plan and connect to AKS
+
+```bash
 export TF_VAR_subscription_id=$(az account show --query id -o tsv)
+make validate
 make init
-make plan    # Review the plan carefully
-make apply
+make plan
+```
 
-# 4. Connect to AKS
+Review the saved plan. Continue only if it targets the intended environment.
+
+```bash
+make apply
 az aks get-credentials \
   --resource-group rg-vault-k8s-dev \
   --name aks-vault-k8s-dev
+kubectl config current-context
+```
 
-# 5. Deploy Vault HA cluster (reads Terraform outputs automatically)
+### 3 · Deploy and initialize Vault
+
+```bash
+make vault-deploy-dry-run
 make vault-deploy
+```
 
-# 6. Initialize the Vault cluster (first time only)
-make vault-init
-# ⚠ Store recovery keys and root token securely!
+> **First initialization only**  
+> Run `make vault-init` once for a new cluster. Protect the recovery keys and initial root token immediately. For an existing cluster, follow the [seal recovery runbook](docs/runbooks/seal-recovery.md).
 
-# 7. Configure multi-tenancy (KV v2, policies, K8s auth)
-export VAULT_TOKEN="<root-token-from-init>"
+Provide the bootstrap token through a private shell prompt. Keep shell tracing disabled. Use a scoped identity for routine operations.
+
+```bash
+read -rsp "Vault bootstrap token: " VAULT_TOKEN
+echo
+export VAULT_TOKEN
 make vault-configure
-
-# 8. Verify cluster health
 kubectl exec -n vault vault-0 -- vault status
-kubectl exec -n vault vault-0 -- vault operator raft list-peers
+```
 
-# 9. Deploy in-cluster PostgreSQL
+Confirm that Vault is initialized and unsealed. From an authenticated Vault CLI with the necessary permissions, run `vault operator raft list-peers` and check for a leader and the expected peers.
+
+### 4 · Exercise both delivery patterns
+
+```bash
 make postgresql-deploy
-
-# 10. Configure dynamic secrets (database + PKI engines)
 make vault-dynamic-secrets
-
-# 11. Deploy External Secrets Operator
 make eso-deploy
-
-# 12. Deploy sample apps (both injection patterns)
 make sample-deploy
-
-# 13. Deploy observability stack (Prometheus, Grafana, Loki)
 make observability-deploy
-
-# 14. Enable Vault audit logging
 make configure-audit
+unset VAULT_TOKEN
 ```
 
-## Project Roadmap
+Verify that both applications can authenticate without logging secret values. Follow the [rotation procedure](docs/runbooks/secret-rotation.md) and check whether each application picks up the new credential.
 
-| Phase | Description | Status |
-|-------|-------------|--------|
-| 1 | Azure Infrastructure (Terraform: AKS, Key Vault, Networking, Monitoring) | Complete |
-| 2 | Vault HA Deployment (Helm, Raft storage, auto-unseal, failover validation) | Complete |
-| 3 | Multi-Tenancy & Auth (KV v2 paths, HCL policies, Kubernetes auth method) | Complete |
-| 4 | Dynamic Secrets & Rotation (PostgreSQL credentials, PKI certificates) | Complete |
-| 5 | Secret Injection Patterns (Vault Agent Sidecar vs External Secrets Operator) | Complete |
-| 6 | Observability & Testing (Audit logs, Loki + Grafana, bats test suite, CI/CD) | Complete |
+## Operations
 
-## Cost Estimation (Dev Environment)
+| Question | Where to start |
+| --- | --- |
+| Is the deployment healthy? | Run `make test` and review the [observability guide](docs/observability.md). |
+| Why did a renewal fail? | Correlate Vault audit events in Loki with lease and application metrics in Grafana. |
+| Can a team read another team's data? | Review [Vault policies](vault/) and test authorization with the intended service account. |
+| What changes before the next rollout? | Run `make lint` and `make security-scan`, then review the Terraform plan. |
 
-| Component | Monthly Cost (EUR) |
-|-----------|--------------------|
-| AKS control plane | 0 (free tier) |
-| 2x Standard_B2s_v2 nodes | ~65 |
-| Azure Key Vault (standard) | < 2 |
-| Managed disks (2x 32GB LRS) | ~3.5 |
-| Log Analytics workspace | ~5-10 |
-| **Total** | **~75-80** |
-| **Weekends only (~8h/week)** | **~12-15** |
+<details>
+<summary><strong>Design decisions and development costs</strong></summary>
 
-> Tip: Use `make destroy` to tear down infrastructure when not actively working.
-> Recreate with `make init && make plan && make apply` in ~15 minutes.
+| Choice | Operational impact |
+| --- | --- |
+| Integrated Raft | Vault manages its own storage and quorum. |
+| Azure CNI and Calico | Pods use virtual network addresses and namespace traffic policies. |
+| Workload identity | The Azure identity used for unsealing is separate from application authentication. |
+| Prometheus, Grafana and Loki | Operators can investigate service metrics and audit events together. |
 
-## Key Design Decisions
+The original development estimate was approximately €75–80 per month for two Standard B2s v2 nodes, managed disks, Key Vault and Log Analytics. Check current prices, region and ingestion volume. Review retained storage, backups and state before using `make destroy` in a disposable environment.
 
-| Decision | Choice | Why |
-|----------|--------|-----|
-| Vault Edition | OSS | Free; path-based multi-tenancy provides equivalent isolation for this scope |
-| Storage Backend | Raft (integrated) | No external Consul dependency, simpler operations, built-in HA |
-| Network Plugin | Azure CNI | Pods get VNet IPs, enabling Key Vault service endpoint access |
-| Identity | Workload Identity | Successor to Pod Identity (deprecated); OIDC-based, more secure |
-| Key Vault Auth | Access Policies | Simpler for single-purpose KV; RBAC preferred in multi-team enterprise setups |
-| Network Policy | Calico | Enables pod-level segmentation between tenant namespaces |
-| Secret Injection | Both patterns | Demonstrates Vault Agent (in-memory) vs ESO (K8s Secrets) trade-offs |
-
-## Repository Structure
-
-```
-.
-├── terraform/              # Infrastructure as Code
-│   ├── modules/            # Reusable Terraform modules
-│   │   ├── aks/            # Azure Kubernetes Service
-│   │   ├── keyvault/       # Azure Key Vault + managed identity
-│   │   ├── monitoring/     # Log Analytics + Container Insights
-│   │   └── networking/     # VNet, subnets, NSGs
-│   └── environments/       # Environment-specific tfvars
-├── helm/                   # Helm chart values
-│   ├── vault/              # Vault HA configuration
-│   ├── postgresql/         # In-cluster PostgreSQL for dynamic secrets
-│   ├── external-secrets/   # External Secrets Operator
-│   ├── prometheus/         # kube-prometheus-stack (metrics + Grafana)
-│   └── loki/               # Loki stack (log aggregation + Promtail)
-├── vault/                  # Vault configuration
-│   ├── policies/           # HCL policy files per team
-│   ├── config/             # Auth methods, secrets engine reference configs
-│   └── scripts/            # Initialization and rotation scripts
-├── kubernetes/             # Kubernetes manifests
-│   ├── namespaces/         # Team namespace definitions
-│   ├── rbac/               # Cluster role bindings
-│   ├── external-secrets/   # ExternalSecret CRDs
-│   └── workloads/          # Demo applications
-├── monitoring/             # Observability configuration
-│   ├── dashboards/         # Grafana dashboard JSON
-│   └── alerts/             # Alert rules
-├── tests/                  # Test suites
-│   └── bats/               # Shell-based Vault and Terraform tests
-└── docs/                   # Project documentation
-    ├── architecture.md     # Detailed architecture
-    ├── multi-tenancy.md    # Multi-tenancy design
-    └── runbooks/           # Operational procedures
-```
+</details>
 
 ## Documentation
 
-- [Architecture Overview](docs/architecture.md)
-- [Multi-Tenancy Design](docs/multi-tenancy.md)
-- [Seal Recovery Runbook](docs/runbooks/seal-recovery.md)
-- [Dynamic Secrets Architecture](docs/dynamic-secrets.md)
-- [Secret Injection Patterns](docs/secret-injection.md)
-- [Observability Architecture](docs/observability.md)
-- [Secret Rotation Runbook](docs/runbooks/secret-rotation.md)
+[Terraform](terraform/) · [Helm values](helm/) · [Kubernetes workloads](kubernetes/) · [Vault configuration](vault/) · [Monitoring](monitoring/) · [Bats tests](tests/bats/)
+
+- [Seal recovery](docs/runbooks/seal-recovery.md)
+- [Secret rotation](docs/runbooks/secret-rotation.md)
+- [Multi-tenancy](docs/multi-tenancy.md)
+- [Dynamic secrets](docs/dynamic-secrets.md)
+- [Injection patterns](docs/secret-injection.md)
+- [Observability](docs/observability.md)
 
 ## License
 
